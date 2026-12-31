@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Class 模型提取器 · 纯前端反编译</title>
+<style>
+:root{--bg:#0f1218;--card:#1a202b;--line:#2c3543;--fg:#e7edf5;--dim:#8e9bb0;--acc:#4ea1ff;--ok:#4ade80;--warn:#fbbf24}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;padding:16px;padding-bottom:40px}
+h1{font-size:20px;margin:0 0 6px}
+.sub{color:var(--dim);font-size:13px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
+label{display:block;font-size:13px;color:var(--dim);margin:10px 0 6px}
+input[type=text]{width:100%;background:#111720;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:10px 12px;font-size:15px}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:22px 12px;text-align:center;color:var(--dim);font-size:14px;background:#141a24}
+.drop.hot{border-color:var(--acc);color:var(--acc)}
+.btn{display:block;width:100%;background:var(--acc);color:#08131f;border:0;border-radius:11px;padding:13px;font-size:16px;font-weight:700;margin-top:12px;cursor:pointer}
+.btn.sec{background:#26303e;color:var(--fg);font-weight:500;font-size:14px}
+.btn:active{opacity:.8}
+.row{display:flex;gap:8px}.row>.btn{margin-top:10px}
+textarea{width:100%;min-height:300px;background:#0c1119;border:1px solid var(--line);color:#cfe3ff;border-radius:10px;padding:12px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;resize:vertical;white-space:pre;overflow:auto}
+.chk{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--fg);margin:10px 0}
+.chk input{width:18px;height:18px;accent-color:var(--acc)}
+#log{font-size:13px;color:var(--dim);white-space:pre-wrap;max-height:150px;overflow:auto;margin-top:8px}
+.tag{display:inline-block;background:#26303e;color:var(--acc);border-radius:6px;padding:1px 7px;font-size:12px;margin-right:6px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}
+.hint{font-size:12px;color:var(--dim);margin-top:8px}
+</style>
+</head>
+<body>
+<h1>Class 模型提取器</h1>
+<div class="sub">纯 HTML + JS，零依赖、离线可用。把 .class / .jar 里的模型参数提取成 TXT / JSON，直接喂给 AI。</div>
+
+<div class="card">
+  <div class="drop" id="drop">点这里选文件，或把 <b>.class / .jar / .zip</b> 拖进来<br><span style="font-size:12px">支持多选；jar 会自动解开，只处理里面的 class</span></div>
+  <input type="file" id="file" accept=".class,.jar,.zip" multiple hidden>
+  <label>类名过滤（留空 = 全部，填 model 只看模型类）</label>
+  <input type="text" id="filter" value="model" placeholder="例如 model / ModelRenderer / 留空">
+  <label class="chk"><input type="checkbox" id="allCalls"> 显示全部方法调用（排查用，输出会变长）</label>
+  <button class="btn" id="run">提取模型文本</button>
+  <div id="log"></div>
+</div>
+
+<div class="card">
+  <div style="font-size:14px;font-weight:600;margin-bottom:8px">输出结果 <span class="tag" id="cnt">0 个类</span></div>
+  <textarea id="out" readonly placeholder="结果会显示在这里，可直接全选复制给 AI"></textarea>
+  <div class="row">
+    <button class="btn sec" id="copy">复制文本</button>
+    <button class="btn sec" id="dlTxt">下载 .txt</button>
+  </div>
+  <div class="row">
+    <button class="btn sec" id="json">切到 JSON 结构</button>
+    <button class="btn sec" id="dlJson">下载 .json</button>
+  </div>
+  <div class="hint">TXT 是可读的 Java 风格调用记录；JSON 是结构化的 box / rotationPoint 列表，适合让 AI 重写模型。</div>
+</div>
+
+<div class="card hint" style="font-size:13px;line-height:1.8">
+<b>能做什么</b>：浏览器里直接解析 class 常量池与字节码，抓出 <code>addBox(...)</code>、<code>setRotationPoint(...)</code>、<code>ModelRenderer</code> 构造等调用的数字参数，变成文本/JSON。不需要 Java、不需要联网、不需要装 App。<br>
+<b>做不到什么</b>：它不是完整反编译器，不还原 if/for、变量名和类结构。遇到参数来自变量或字段时会显示 <code>?</code>；被混淆的类名会保留原样（但调用参数还在）。要完整 Java 源码，仍需 PC 端 Vineflower/CFR。<br>
+<b>安卓用法</b>：把本文件存到手机，用 Chrome / Via 等浏览器打开即可，可「添加到主屏幕」当 App 用。
+</div>
+
+<script>
+/* ============ Class 模型提取引擎（纯 JS，零依赖，可离线） ============ */
+/* 功能：解析 .class / .jar 字节码，提取模型构造参数（addBox 等）并输出可读文本 */
+
+/* ---------- 1. DEFLATE 解压（用于 jar/zip 内的压缩条目） ---------- */
+function inflateRaw(data){
+  let pos=0, bitBuf=0, bitCnt=0;
+  let out=new Uint8Array(1024), outLen=0;
+  function put(b){ if(outLen===out.length){ const n=new Uint8Array(out.length*2); n.set(out); out=n; } out[outLen++]=b; }
+  function bits(n){ while(bitCnt<n){ if(pos>=data.length) throw new Error('deflate: 数据意外结束'); bitBuf|=data[pos++]<<bitCnt; bitCnt+=8; } const v=bitBuf&((1<<n)-1); bitBuf>>>=n; bitCnt-=n; return v; }
+  function revBits(v,n){ let r=0; for(let i=0;i<n;i++){ r=(r<<1)|(v&1); v>>>=1; } return r; }
+  function buildHuff(lens){
+    const count=new Int32Array(16), next=new Int32Array(16), map=new Map();
+    for(const l of lens) if(l>0) count[l]++;
+    let c=0;
+    for(let l=1;l<=15;l++){ c=(c+count[l-1])<<1; next[l]=c; }
+    for(let s=0;s<lens.length;s++){ const l=lens[s]; if(!l) continue; map.set((l<<16)|revBits(next[l]++,l),s); }
+    return map;
+  }
+  function decode(map){ let cur=0; for(let l=1;l<=15;l++){ cur|=bits(1)<<(l-1); const s=map.get((l<<16)|cur); if(s!==undefined) return s; } throw new Error('deflate: 非法哈夫曼码'); }
+  const LEN_BASE=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  const LEN_EXTRA=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+  const DST_BASE=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  const DST_EXTRA=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+  function fixedTables(){
+    const ll=new Uint8Array(288);
+    for(let i=0;i<144;i++) ll[i]=8;
+    for(let i=144;i<256;i++) ll[i]=9;
+    for(let i=256;i<280;i++) ll[i]=7;
+    for(let i=280;i<288;i++) ll[i]=8;
+    return [buildHuff(ll),buildHuff(new Uint8Array(30).fill(5))];
+  }
+  function dynamicTables(){
+    const HLIT=bits(5)+257, HDIST=bits(5)+1, HCLEN=bits(4)+4;
+    const order=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+    const cl=new Uint8Array(19);
+    for(let i=0;i<HCLEN;i++) cl[order[i]]=bits(3);
+    const clMap=buildHuff(cl);
+    const lens=new Uint8Array(HLIT+HDIST);
+    let i=0;
+    while(i<lens.length){
+      const s=decode(clMap);
+      if(s<16) lens[i++]=s;
+      else if(s===16){ let r=bits(2)+3; const v=lens[i-1]; while(r--) lens[i++]=v; }
+      else if(s===17){ let r=bits(3)+3; while(r--) lens[i++]=0; }
+      else { let r=bits(7)+11; while(r--) lens[i++]=0; }
+    }
+    return [buildHuff(lens.slice(0,HLIT)),buildHuff(lens.slice(HLIT))];
+  }
+  function copyBack(dist,len){
+    if(dist<1||dist>outLen) throw new Error('deflate: 非法回溯距离');
+    for(let i=0;i<len;i++) put(out[outLen-dist]);
+  }
+  let final=0;
+  do{
+    final=bits(1); const type=bits(2);
+    if(type===0){
+      bitBuf=0; bitCnt=0;
+      const len=data[pos]|data[pos+1]<<8; pos+=4; // LEN + NLEN
+      for(let i=0;i<len;i++) put(data[pos++]);
+    } else if(type===1||type===2){
+      const [litMap,dstMap]=type===1?fixedTables():dynamicTables();
+      for(;;){
+        const s=decode(litMap);
+        if(s<256) put(s);
+        else if(s===256) break;
+        else{
+          const li=s-257;
+          const len=LEN_BASE[li]+bits(LEN_EXTRA[li]);
+          const di=decode(dstMap);
+          const dist=DST_BASE[di]+bits(DST_EXTRA[di]);
+          copyBack(dist,len);
+        }
+      }
+    } else throw new Error('deflate: 保留块类型');
+  }while(!final);
+  return out.slice(0,outLen);
+}
+
+/* ---------- 2. ZIP / JAR 读取 ---------- */
+function readZip(u8){
+  const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+  const u16=o=>dv.getUint16(o,true), u32=o=>dv.getUint32(o,true);
+  let eocd=-1;
+  for(let i=u8.length-22;i>=Math.max(0,u8.length-65558);i--){ if(u32(i)===0x06054b50){ eocd=i; break; } }
+  if(eocd<0) throw new Error('不是有效的 jar/zip（找不到 EOCD）');
+  const count=u16(eocd+10), cdOff=u32(eocd+16);
+  let p=cdOff; const files=[];
+  for(let n=0;n<count;n++){
+    if(u32(p)!==0x02014b50) throw new Error('中央目录损坏 @'+p);
+    const method=u16(p+10), csize=u32(p+20), nlen=u16(p+28), elen=u16(p+30), clen=u16(p+32), lho=u32(p+42);
+    const name=new TextDecoder('utf-8').decode(u8.slice(p+46,p+46+nlen));
+    const lnl=u16(lho+26), lel=u16(lho+28), start=lho+30+lnl+lel;
+    let data=u8.slice(start,start+csize);
+    if(method===8) data=inflateRaw(data);
+    else if(method!==0) throw new Error('不支持的压缩方式 '+method+'：'+name);
+    files.push({name,data});
+    p+=46+nlen+elen+clen;
+  }
+  return files;
+}
+
+/* ---------- 3. class 文件解析 ---------- */
+function decodeMUTF8(u8){
+  const s=[]; let i=0;
+  while(i<u8.length){
+    const b=u8[i++];
+    if(b<0x80) s.push(String.fromCharCode(b));
+    else if((b&0xE0)===0xC0){ s.push(String.fromCharCode(((b&0x1F)<<6)|(u8[i++]&0x3F))); }
+    else if((b&0xF0)===0xE0){ s.push(String.fromCharCode(((b&0x0F)<<12)|((u8[i++]&0x3F)<<6)|(u8[i++]&0x3F))); }
+    else s.push(String.fromCharCode(b));
+  }
+  return s.join('');
+}
+function parseClass(u8){
+  const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+  let p=0;
+  const u1=()=>u8[p++], u2=()=>{const v=dv.getUint16(p,false);p+=2;return v;}, u4=()=>{const v=dv.getUint32(p,false);p+=4;return v;};
+  if(u4()!==0xCAFEBABE) throw new Error('不是 .class 文件（魔数不对）');
+  const minor=u2(), major=u2(), cpc=u2();
+  const cp=new Array(cpc);
+  for(let i=1;i<cpc;i++){
+    const tag=u1();
+    switch(tag){
+      case 1: { const len=u2(); cp[i]={tag,str:decodeMUTF8(u8.slice(p,p+len))}; p+=len; break; }
+      case 3: cp[i]={tag,val:dv.getInt32(p,false)}; p+=4; break;
+      case 4: cp[i]={tag,val:dv.getFloat32(p,false)}; p+=4; break;
+      case 5: case 6: { const v=tag===5?dv.getBigInt64?dv.getBigInt64(p,false):0:dv.getFloat64(p,false); cp[i]={tag,val:v}; p+=8; i++; break; }
+      case 7: case 8: case 16: case 19: case 20: cp[i]={tag,idx:u2()}; break;
+      case 9: case 10: case 11: case 12: case 17: case 18: cp[i]={tag,a:u2(),b:u2()}; break;
+      case 15: cp[i]={tag,kind:u1(),idx:u2()}; break;
+      default: throw new Error('未知常量池 tag '+tag+' @'+i);
+    }
+  }
+  const utf=i=>(cp[i]&&cp[i].tag===1)?cp[i].str:'?';
+  const clsName=i=>{ const e=cp[i]; return e&&e.tag===7?utf(e.idx):'?'; };
+  const nat=i=>{ const e=cp[i]; return e?{name:utf(e.a),desc:utf(e.b)}:{name:'?',desc:'?'}; };
+  const ref=i=>{ const e=cp[i]; if(!e) return {cls:'?',name:'?',desc:'()V'}; const n=nat(e.b); return {cls:clsName(e.a),name:n.name,desc:n.desc}; };
+  u2(); // access_flags
+  const thisIdx=u2(), superIdx=u2();
+  const ic=u2(); p+=ic*2;
+  function attrs(){
+    const n=u2(); const list=[];
+    for(let k=0;k<n;k++){ const ni=u2(), len=u4(); list.push({name:utf(ni),data:u8.slice(p,p+len)}); p+=len; }
+    return list;
+  }
+  function members(){
+    const n=u2(); const list=[];
+    for(let k=0;k<n;k++){
+      u2(); const name=utf(u2()), desc=utf(u2());
+      const al=attrs(); let code=null;
+      for(const a of al) if(a.name==='Code'){
+        const d=a.data, dd=new DataView(d.buffer,d.byteOffset,d.byteLength);
+        const clen=dd.getUint32(4,false); code=d.slice(8,8+clen);
+      }
+      list.push({name,desc,code});
+    }
+    return list;
+  }
+  const fields=members(), methods=members();
+  const classAttrs=attrs();
+  return {name:clsName(thisIdx),super:clsName(superIdx),major,minor,cp,utf,ref,fields,methods,classAttrs};
+}
+
+/* ---------- 4. 描述符 / 字节码指令长度 ---------- */
+function parseDesc(desc){
+  let i=1; const args=[];
+  while(i<desc.length&&desc[i]!==')'){
+    let t=desc[i];
+    if(t==='['){ t='['; while(desc[i]==='[') i++; if(desc[i]==='L'){ while(desc[i]!==';') i++; i++; } else i++; }
+    else if(t==='L'){ while(desc[i]!==';') i++; i++; }
+    else i++;
+    args.push(t);
+  }
+  const ret=desc.slice(i+1);
+  return {args,ret};
+}
+function insnLen(c,p){
+  const op=c[p];
+  if(op===0xaa){ // tableswitch
+    let q=p+1; while((q%4)!==0) q++;
+    const low=s32(c,q+4), high=s32(c,q+8);
+    return (q+12+(high-low+1)*4)-p;
+  }
+  if(op===0xab){ // lookupswitch
+    let q=p+1; while((q%4)!==0) q++;
+    const np=s32(c,q+4);
+    return (q+8+np*8)-p;
+  }
+  if(op===0xc4){ return c[p+1]===0x84?6:4; }
+  const L2=[0x10,0x12,0x15,0x16,0x17,0x18,0x19,0x36,0x37,0x38,0x39,0x3a,0xbc,0xa9];
+  if(L2.includes(op)) return 2;
+  if([0x11,0x13,0x14,0x84,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xbb,0xbd,0xc0,0xc1,0xc6,0xc7].includes(op)) return 3;
+  if([0xb9,0xba,0xc8,0xc9].includes(op)) return 5;
+  if(op===0xc5) return 4;
+  return 1;
+}
+function s32(c,o){ const dv=new DataView(c.buffer,c.byteOffset||0,c.byteLength); return dv.getInt32(o,false); }
+function u16b(c,o){ const dv=new DataView(c.buffer,c.byteOffset||0,c.byteLength); return dv.getUint16(o,false); }
+function s8(c,o){ const v=c[o]; return v>127?v-256:v; }
+function s16b(c,o){ const dv=new DataView(c.buffer,c.byteOffset||0,c.byteLength); return dv.getInt16(o,false); }
+
+/* ---------- 5. 字节码扫描：提取方法调用与常量参数 ---------- */
+const MODEL_KEYS=/addBox|setRotationPoint|setTextureOffset|setRotationAngles|setRotation|rotateAngle|ModelRenderer|ModelBox|TexturedQuad|ModelBase|setTextureSize|mirror|offsetX|offsetY|offsetZ/i;
+function scanCode(C,method,opts){
+  const c=method.code; if(!c) return [];
+  const cp=C.cp, stack=[], calls=[];
+  const push=v=>stack.push(v===undefined?null:v);
+  const pop=()=>stack.length?stack.pop():null;
+  const popN=n=>{const a=[];for(let i=0;i<n;i++)a.unshift(pop());return a;};
+  const ldcVal=idx=>{
+    const e=cp[idx]; if(!e) return null;
+    if(e.tag===3||e.tag===4) return e.val;
+    if(e.tag===8) return C.utf(e.idx);
+    if(e.tag===7) return C.utf(e.idx);
+    if(e.tag===5||e.tag===6) return e.val;
+    return null;
+  };
+  const HAS_IDX=[0x12,0x13,0x14,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbd,0xc0,0xc1,0xc5];
+  let p=0, guard=0;
+  while(p<c.length&&guard++<200000){
+    const op=c[p], len=insnLen(c,p);
+    const idx=HAS_IDX.includes(op)?(op===0x12?c[p+1]:u16b(c,p+1)):-1;
+    switch(true){
+      case op===0x01: push(null); break;                       // aconst_null
+      case op>=0x02&&op<=0x08: push(op-0x03); break;          // iconst_m1..5
+      case op>=0x0b&&op<=0x0d: push(op-0x0b); break;          // fconst_0..2
+      case op>=0x09&&op<=0x0a: case op>=0x0e&&op<=0x0f: push(null); break;
+      case op===0x10: push(s8(c,p+1)); break;
+      case op===0x11: push(s16b(c,p+1)); break;
+      case op===0x12||op===0x13||op===0x14: push(ldcVal(idx)); break;
+      case (op>=0x15&&op<=0x35): push(null); break;            // 各种 load
+      case op===0x59: push(stack.length?stack[stack.length-1]:null); break; // dup
+      case op===0x57||op===0x58: pop(); break;
+      case (op>=0x60&&op<=0x83): { const a=popN(2); if(a[0]!=null&&a[1]!=null&&typeof a[0]==='number'&&typeof a[1]==='number') push(calc(op,a[0],a[1])); else push(null); break; }
+      case (op>=0x85&&op<=0x93): { const a=pop(); push(a); break; }
+      case op===0x84||op===0x94||op===0x95||op===0x96||op===0x97||op===0x98: break;
+      case (op>=0x36&&op<=0x3a): pop(); break;
+      case (op>=0x3b&&op<=0x4e): pop(); break;
+      case (op>=0x4f&&op<=0x56): popN(3); break;
+      case op===0xbb: push(null); break;                       // new
+      case op===0xb2: { const f=C.ref(idx),d=parseDesc(f.desc); push(null); break; } // getstatic
+      case op===0xb3: { const f=C.ref(idx),d=parseDesc(f.desc); pop(); break; }
+      case op===0xb4: { const f=C.ref(idx); pop(); push(null); break; }
+      case op===0xb5: { const f=C.ref(idx); popN(2); break; }
+      case (op>=0xb6&&op<=0xb9): {
+        const r=C.ref(idx), d=parseDesc(r.desc);
+        const args=popN(d.args.length);
+        if(op!==0xb8) pop(); // objectref
+        calls.push({cls:r.cls,name:r.name,desc:r.desc,args,ret:d.ret,offset:p});
+        if(d.ret!=='V') push(null);
+        break;
+      }
+      case op===0xba: { const e=cp[idx], n=e?C.utf(e.b):'', d=parseDesc(n); popN(d.args.length); if(d.ret!=='V')push(null); break; }
+      case op===0xbe||op===0xc0||op===0xc1||op===0xbf: break; // arraylength/checkcast/instanceof/athrow（栈顶保持不变或近似）
+      default: break;
+    }
+    p+=len;
+  }
+  return {calls,method:method.name,desc:method.desc};
+}
+function calc(op,a,b){
+  switch(op){
+    case 0x60:return a+b; case 0x64:return a-b; case 0x68:return a*b; case 0x6c:return b?a/b:null; case 0x70:return b?a%b:null;
+    case 0x62:return a+b; case 0x66:return a-b; case 0x6a:return a*b; case 0x6e:return b?a/b:null; case 0x72:return b?a%b:null;
+    case 0x78:return a<<b; case 0x7a:return a>>b; case 0x7c:return a>>>b;
+    case 0x7e:return a&b; case 0x80:return a|b; case 0x82:return a^b;
+    default:return (typeof a==='number'&&typeof b==='number')?a+b:null;
+  }
+}
+
+/* ---------- 6. 输出格式化 ---------- */
+function fmt(v){
+  if(v===null||v===undefined) return '?';
+  if(typeof v==='string') return JSON.stringify(v);
+  if(typeof v==='bigint') return v.toString();
+  if(Number.isInteger(v)) return String(v);
+  return String(Math.round(v*1000)/1000);
+}
+function isNum(v){ return typeof v==='number'&&isFinite(v); }
+function extractModel(C,opts){
+  const out=[], boxes=[], points=[];
+  const filter=(opts&&opts.filter)||'';
+  const all=(opts&&opts.allCalls)||false;
+  for(const m of C.methods){
+    if(!m.code) continue;
+    const {calls}=scanCode(C,m);
+    const lines=[];
+    for(const c of calls){
+      const hit=MODEL_KEYS.test(c.cls+' '+c.name)|| (c.args.length>=3&&c.args.every(isNum));
+      if(!hit&&!all) continue;
+      const argTxt=c.args.map(fmt).join(', ');
+      const shortCls=c.cls.split('/').pop();
+      lines.push('  '+c.name+'('+argTxt+')'+(shortCls&&shortCls!=='?'?'  \/\/ '+shortCls:''));
+      // 结构化提取
+      const a=c.args;
+      if(/^addBox$/i.test(c.name)&&a.length>=6&&a.slice(0,6).every(isNum)){
+        boxes.push({offset:a.slice(0,3),size:a.slice(3,6),scale:a.length>=7&&isNum(a[6])?a[6]:null});
+      }
+      if(/setRotationPoint/i.test(c.name)&&a.length>=3&&a.slice(0,3).every(isNum)) points.push(a.slice(0,3));
+    }
+    if(lines.length) out.push('--- 方法 '+m.name+m.desc+'（'+parseDesc(m.desc).args.length+' 个参数）---\n'+lines.join('\n'));
+  }
+  return {out,boxes,points,filter};
+}
+function renderText(entry,C,opts){
+  const r=extractModel(C,opts);
+  const head=[
+    '// 来源: '+entry,
+    '// 类: '+C.name+(C.super&&C.super!=='?'?' extends '+C.super:''),
+    '// class 版本: '+C.major+'.'+C.minor+'  (Java '+(C.major-44)+')',
+    '// 说明: 由字节码直接提取，非完整反编译；? 表示该参数来自变量/字段，不是常量',
+    ''
+  ].join('\n');
+  return head+(r.out.length?r.out.join('\n\n'):'（未发现模型相关常量调用，可勾选「显示全部调用」或检查是否混淆/参数来自变量）');
+}
+function renderJSON(entries,opts){
+  const obj={};
+  for(const e of entries){
+    const r=extractModel(e.C,opts);
+    obj[e.name]={class:e.C.name,super:e.C.super,boxes:r.boxes,rotationPoints:r.points};
+  }
+  return JSON.stringify(obj,null,2);
+}
+
+</script>
+<script>
+const $=id=>document.getElementById(id);
+const log=(s,cls)=>{const d=document.createElement('div');if(cls)d.className=cls;d.textContent=s;$('log').appendChild(d);$('log').scrollTop=$('log').scrollHeight;};
+let FILES=[]; // {name,data}
+let RESULTS=[]; // {name,C}
+let showJSON=false;
+
+async function collect(fileList){
+  $('log').innerHTML=''; FILES=[];
+  for(const f of fileList){
+    try{
+      const u8=new Uint8Array(await f.arrayBuffer());
+      if(/\.(jar|zip)$/i.test(f.name)){
+        const zs=readZip(u8);
+        let n=0;
+        for(const z of zs) if(/\.class$/i.test(z.name)){ FILES.push({name:z.name,data:z.data}); n++; }
+        log(f.name+'：解开 '+zs.length+' 个条目，其中 class '+n+' 个','ok');
+      } else if(/\.class$/i.test(f.name)){
+        FILES.push({name:f.name,data:u8}); log(f.name+'：已载入','ok');
+      } else log(f.name+'：跳过（不支持的格式）','warn');
+    }catch(e){ log(f.name+'：'+e.message,'warn'); }
+  }
+  log('待处理 class 共 '+FILES.length+' 个');
+}
+$('file').addEventListener('change',e=>collect(e.target.files));
+$('drop').addEventListener('click',()=>$('file').click());
+['dragenter','dragover'].forEach(t=>$('drop').addEventListener(t,e=>{e.preventDefault();$('drop').classList.add('hot');}));
+['dragleave','drop'].forEach(t=>$('drop').addEventListener(t,e=>{e.preventDefault();$('drop').classList.remove('hot');}));
+$('drop').addEventListener('drop',e=>collect(e.dataTransfer.files));
+
+function opts(){ return {filter:$('filter').value.trim(),allCalls:$('allCalls').checked}; }
+$('run').addEventListener('click',()=>{
+  if(!FILES.length){ log('先选文件','warn'); return; }
+  RESULTS=[]; const o=opts(); let err=0;
+  const flt=o.filter.toLowerCase();
+  for(const f of FILES){
+    if(flt&&!f.name.toLowerCase().includes(flt)) continue;
+    try{ const C=parseClass(f.data); RESULTS.push({name:f.name,C}); }
+    catch(e){ err++; if(err<4) log(f.name+'：'+e.message,'warn'); }
+  }
+  $('cnt').textContent=RESULTS.length+' 个类';
+  log('成功解析 '+RESULTS.length+' 个类'+(err?'，失败 '+err+' 个':''),'ok');
+  draw();
+});
+function currentText(){
+  if(showJSON) return renderJSON(RESULTS,opts());
+  return RESULTS.map(r=>renderText(r.name,r.C,opts())).join('\n\n'+'='.repeat(50)+'\n\n')||'（无结果）';
+}
+function draw(){ $('out').value=currentText(); }
+['filter','allCalls'].forEach(id=>$(id).addEventListener('change',()=>{if(RESULTS.length)draw();}));
+$('json').addEventListener('click',()=>{ showJSON=!showJSON; $('json').textContent=showJSON?'切回 TXT 文本':'切到 JSON 结构'; draw(); });
+$('copy').addEventListener('click',async()=>{
+  try{ await navigator.clipboard.writeText($('out').value); log('已复制','ok'); }
+  catch(e){ $('out').select(); document.execCommand('copy'); log('已复制（兼容模式）','ok'); }
+});
+function download(name,text,type){
+  const b=new Blob([text],{type:type+';charset=utf-8'}), u=URL.createObjectURL(b), a=document.createElement('a');
+  a.href=u; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(u),2000);
+}
+$('dlTxt').addEventListener('click',()=>{ if(!RESULTS.length)return; download('模型提取.txt',RESULTS.map(r=>renderText(r.name,r.C,opts())).join('\n\n'),'text/plain'); });
+$('dlJson').addEventListener('click',()=>{ if(!RESULTS.length)return; download('模型结构.json',renderJSON(RESULTS,opts()),'application/json'); });
+</script>
+</body>
+</html>
